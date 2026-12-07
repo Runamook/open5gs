@@ -23,6 +23,19 @@ int ogs_dbi_session_data(
         const char *supi, const ogs_s_nssai_t *s_nssai, const char *dnn,
         ogs_session_data_t *session_data)
 {
+    return ogs_dbi_session_data_from(ogs_mongoc()->collection.subscriber,
+            supi, s_nssai, dnn, session_data);
+}
+
+/*
+ * Same as ogs_dbi_session_data(), but reads from the given collection.
+ * The SUPI type selects the document key, e.g. "imsi-<digits>" queries
+ * {imsi: <digits>} and "msisdn-<digits>" queries {msisdn: <digits>}.
+ */
+int ogs_dbi_session_data_from(void *collection,
+        const char *supi, const ogs_s_nssai_t *s_nssai, const char *dnn,
+        ogs_session_data_t *session_data)
+{
     int rv = OGS_OK;
     mongoc_cursor_t *cursor = NULL;
     bson_t *query = NULL;
@@ -41,6 +54,7 @@ int ogs_dbi_session_data(
     char *supi_type = NULL;
     char *supi_id = NULL;
 
+    ogs_assert(collection);
     ogs_assert(supi);
     ogs_assert(dnn);
     ogs_assert(session_data);
@@ -53,9 +67,9 @@ int ogs_dbi_session_data(
     query = BCON_NEW(supi_type, BCON_UTF8(supi_id));
 #if MONGOC_CHECK_VERSION(1, 5, 0)
     cursor = mongoc_collection_find_with_opts(
-            ogs_mongoc()->collection.subscriber, query, NULL, NULL);
+            collection, query, NULL, NULL);
 #else
-    cursor = mongoc_collection_find(ogs_mongoc()->collection.subscriber,
+    cursor = mongoc_collection_find(collection,
             MONGOC_QUERY_NONE, 0, 0, 0, query, NULL, NULL);
 #endif
 
