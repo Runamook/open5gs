@@ -596,8 +596,8 @@ static const pcrf_policy_rule_t *find_rule(const policy_ctx_t *ctx)
     return NULL;
 }
 
-/* caller holds db_lock */
-static bool profile_exists(mongoc_collection_t *coll,
+/* caller holds db_lock; 1: found, 0: not found, -1: the query failed */
+static int profile_exists(mongoc_collection_t *coll,
         const char *field, const char *id)
 {
     bson_t *query = NULL, *opts = NULL;
@@ -614,11 +614,16 @@ static bool profile_exists(mongoc_collection_t *coll,
     bson_destroy(query);
     bson_destroy(opts);
 
-    return n > 0;
+    return n < 0 ? -1 : n > 0;
 }
 
+/*
+ * Returns true when a profile was fetched. *db_error is set when a source
+ * could not be queried: whether the subscriber has a profile is unknown
+ * then, so neither a later source nor the template may be used.
+ */
 static bool fetch_profile(const policy_ctx_t *ctx,
-        ogs_session_data_t *session_data, const char **from)
+        ogs_session_data_t *session_data, const char **from, bool *db_error)
 {
     pcrf_context_t *pcrf = pcrf_self();
     int i, rv;
@@ -630,7 +635,7 @@ static bool fetch_profile(const policy_ctx_t *ctx,
         const char *id = src->key == PCRF_POLICY_KEY_IMSI ?
             ctx->imsi : ctx->msisdn;
         char *supi = NULL;
-        bool exists;
+        int exists;
 
         if (!id) continue;
         supi = ogs_msprintf("%s-%s", field, id);
@@ -657,14 +662,19 @@ static bool fetch_profile(const policy_ctx_t *ctx,
             src->mongoc_collection = mongoc_client_get_collection(
                     ogs_mongoc()->client, ogs_mongoc()->name,
                     src->collection);
-        exists = src->mongoc_collection &&
-            profile_exists(src->mongoc_collection, field, id);
+        exists = src->mongoc_collection ?
+            profile_exists(src->mongoc_collection, field, id) : -1;
         rv = OGS_ERROR;
-        if (exists)
+        if (exists > 0)
             rv = ogs_dbi_session_data_from(src->mongoc_collection,
                     supi, NULL, ctx->apn, session_data);
         ogs_thread_mutex_unlock(&pcrf->db_lock);
         ogs_free(supi);
+
+        if (exists < 0) {
+            *db_error = true;
+            return false;
+        }
 
         if (rv == OGS_OK) {
             int j;
@@ -708,7 +718,7 @@ int pcrf_policy_session_data(const char *imsi_bcd, const char *msisdn_bcd,
     ogs_qos_t profile_qos;
     ogs_bitrate_t profile_ambr;
     const char *from = NULL;
-    bool profile;
+    bool profile, db_error = false;
     int i;
 
     ogs_assert(imsi_bcd);
@@ -730,7 +740,14 @@ int pcrf_policy_session_data(const char *imsi_bcd, const char *msisdn_bcd,
     }
 
     memset(session_data, 0, sizeof(*session_data));
-    profile = fetch_profile(&ctx, session_data, &from);
+    profile = fetch_profile(&ctx, session_data, &from, &db_error);
+    if (db_error) {
+        /* as the stock PCRF: no answer from the DB, no session */
+        ogs_error("policy_engine: database error, rejecting IMSI[%s] "
+                "MSISDN[%s] APN[%s]", imsi_bcd,
+                msisdn_bcd ? msisdn_bcd : "-", apn);
+        return OGS_ERROR;
+    }
     if (!profile) {
         if (!conf.no_profile_policy) {
             ogs_error("policy_engine: no profile for IMSI[%s] MSISDN[%s] "
